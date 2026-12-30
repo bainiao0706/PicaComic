@@ -241,14 +241,14 @@ class WnacgComicSource extends ComicSource {
 
     lastPage(document, fallback) {
         let maxPage = 0
-        for (const a of document.querySelectorAll('div.f_left.paginator a')) {
+        for (const a of document.querySelectorAll('div.f_left.paginator a, div.paginator a, .paginator a')) {
             const text = String(a.text || '').trim()
             if (/^\d+$/.test(text)) {
                 const n = Number(text)
                 if (n > maxPage) maxPage = n
             }
         }
-        const thisPageEl = document.querySelector('div.f_left.paginator span.thispage')
+        const thisPageEl = document.querySelector('div.f_left.paginator span.thispage, .paginator span.thispage')
         if (thisPageEl) {
             const cur = Number(String(thisPageEl.text || '').trim())
             if (Number.isFinite(cur) && cur > maxPage) maxPage = cur
@@ -883,17 +883,34 @@ class WnacgComicSource extends ComicSource {
         loadFolders: async (comicId) => {
             const targetId = comicId ? this.comicId(comicId) : '210814'
             const document = new HtmlDocument(await this.get('/users-addfav-id-' + targetId + '.html'))
+            const folders = comicId == null ? { '0': '全部' } : {}
+            let found = 0
             try {
-                const folders = comicId == null ? { '0': '全部' } : {}
                 for (const option of document.querySelectorAll('option')) {
                     if (option.attributes.value) {
-                        folders[option.attributes.value] = String(option.text || '').trim()
+                        folders[option.attributes.value] = this.cleanText(option.text)
+                        found++
                     }
                 }
-                return { folders }
             } finally {
                 document.dispose()
             }
+            if (found === 0 && comicId == null) {
+                const favDoc = new HtmlDocument(await this.get('/users-users_fav.html'))
+                try {
+                    for (const a of favDoc.querySelectorAll('.wn-mc-ftabs a, a[href*="users_fav"]')) {
+                        const href = a.attributes.href || ''
+                        const m = /(?:-c-|[?&]c=)(\d+)/.exec(href)
+                        if (m && m[1] !== '0') {
+                            const name = this.cleanText(a.text)
+                            if (name) folders[m[1]] = name
+                        }
+                    }
+                } finally {
+                    favDoc.dispose()
+                }
+            }
+            return { folders }
         },
         addFolder: async (name) => {
             await this.post('/users-favc_save-id.html', 'favc_name=' + encodeURIComponent(name))
@@ -905,50 +922,159 @@ class WnacgComicSource extends ComicSource {
             return true
         },
         loadComics: async (page, folder) => {
-            const folderId = (folder == null || String(folder).trim() === '')
-                ? '0'
-                : String(folder).trim()
+            const folderId = this._normalizeFolderId(folder)
             const document = new HtmlDocument(await this.get(
                 '/users-users_fav-page-' + page + '-c-' + encodeURIComponent(folderId) + '.html'
             ))
             try {
-                const thisPageEl = document.querySelector('div.f_left.paginator span.thispage')
+                const thisPageEl = document.querySelector('div.f_left.paginator span.thispage, .paginator span.thispage')
                 const thisPage = thisPageEl ? Number(String(thisPageEl.text || '').trim()) : null
                 if (Number.isFinite(thisPage) && thisPage > 0 && thisPage < page) {
                     return { comics: [], maxPage: thisPage }
                 }
                 const comics = []
-                for (const element of document.querySelectorAll('div.asTB')) {
+                const seen = {}
+                const pushFav = (item) => {
+                    if (!item || !item.id || seen[item.id]) return
+                    seen[item.id] = true
+                    if (item.favoriteId) {
+                        this._favoriteIds[this.favoriteKey(item.id, folderId)] = item.favoriteId
+                    }
+                    comics.push(item)
+                }
+                const findFavDelId = (el) => {
+                    for (const a of el.querySelectorAll('.wn-mc-aacts a, p.alopt > a, a')) {
+                        const onclick = a.attributes.onclick || ''
+                        const href = a.attributes.href || ''
+                        const m = /del-id-(\d+)/.exec(onclick) || /del-id-(\d+)/.exec(href)
+                        if (m) return m[1]
+                    }
+                    return undefined
+                }
+
+                // 1. 新版「我的書架」現代作品卡 (.wn-mc-acard)
+                const newCards = document.querySelectorAll('.wn-mc-acard')
+                for (const card of newCards) {
                     try {
-                        const titleEl = element.querySelector('div.box_cel.u_listcon > p.l_title > a')
-                        const coverEl = element.querySelector('div.asTBcell.thumb > div > img')
-                        if (!titleEl || !coverEl) continue
+                        const titleEl = card.querySelector('.wn-mc-atitle > a') ||
+                            card.querySelector('.wn-mc-atitle a') ||
+                            card.querySelector('a[href*="-aid-"]')
+                        const coverEl = card.querySelector('.wn-mc-athumb img') || card.querySelector('img')
+                        if (!titleEl) continue
                         const id = this.comicId(titleEl.attributes.href)
-                        const info = element.querySelector('div.box_cel.u_listcon > p.l_detla')?.text || ''
-                        const pageMatch = /(?:頁數|页数)[：:]\s*(\d+)/.exec(info)
-                        const pages = pageMatch ? Number(pageMatch[1]) : undefined
-                        const onclick = element.querySelector('div.box_cel.u_listcon > p.alopt > a')?.attributes.onclick || ''
-                        const favMatch = /del-id-(\d+)/.exec(onclick)
-                        const favoriteId = favMatch ? favMatch[1] : undefined
-                        if (favoriteId) {
-                            this._favoriteIds[this.favoriteKey(id, folderId)] = favoriteId
-                        }
-                        const descEl = element.querySelector('div.box_cel.u_listcon > p.l_catg > span')
-                        comics.push({
+                        const metaText = [
+                            card.querySelector('.wn-mc-ameta')?.text || '',
+                            card.querySelector('.wn-mc-atop')?.text || '',
+                            card.text || '',
+                        ].join(' ')
+                        const pageMatch = /(?:頁數|页数)[：:]\s*(\d+)|(\d+)\s*(?:張|张|頁|页|[Pp])\b/.exec(metaText)
+                        const pages = pageMatch ? Number(pageMatch[1] || pageMatch[2]) : undefined
+                        const dateMatch = /(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/.exec(metaText)
+                        pushFav({
                             id,
-                            title: this.cleanText(titleEl.text),
+                            title: this.cleanText(titleEl.attributes.title || titleEl.text),
                             subTitle: '',
                             tags: [],
                             pages,
                             maxPage: pages,
-                            favoriteId,
-                            cover: this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original']),
-                            description: descEl
-                                ? String(descEl.text || '').replace(/創建時間：|创建时间：/g, '').trim()
+                            favoriteId: findFavDelId(card),
+                            cover: coverEl
+                                ? this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original'])
                                 : '',
+                            description: dateMatch ? dateMatch[1] : '',
                         })
                     } catch (_) {}
                 }
+
+                // 2. 兼容舊版表格書架 (div.asTB)
+                if (comics.length === 0) {
+                    for (const element of document.querySelectorAll('div.asTB')) {
+                        try {
+                            const titleEl = element.querySelector('div.box_cel.u_listcon > p.l_title > a') ||
+                                element.querySelector('a[href*="-aid-"]')
+                            const coverEl = element.querySelector('div.asTBcell.thumb > div > img') ||
+                                element.querySelector('img')
+                            if (!titleEl || !coverEl) continue
+                            const id = this.comicId(titleEl.attributes.href)
+                            const info = element.querySelector('div.box_cel.u_listcon > p.l_detla')?.text || ''
+                            const pageMatch = /(?:頁數|页数)[：:]\s*(\d+)|(\d+)\s*(?:張|张|頁|页|[Pp])\b/.exec(info)
+                            const pages = pageMatch ? Number(pageMatch[1] || pageMatch[2]) : undefined
+                            const descEl = element.querySelector('div.box_cel.u_listcon > p.l_catg > span')
+                            pushFav({
+                                id,
+                                title: this.cleanText(titleEl.attributes.title || titleEl.text),
+                                subTitle: '',
+                                tags: [],
+                                pages,
+                                maxPage: pages,
+                                favoriteId: findFavDelId(element),
+                                cover: this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original']),
+                                description: descEl
+                                    ? String(descEl.text || '').replace(/創建時間：|创建时间：/g, '').trim()
+                                    : '',
+                            })
+                        } catch (_) {}
+                    }
+                }
+
+                // 3. 兼容網格卡片視圖 (gallary_wrap / gallary_item)
+                if (comics.length === 0) {
+                    for (const li of document.querySelectorAll('div.gallary_wrap > ul.cc > li, li.gallary_item')) {
+                        try {
+                            const brief = this.parseBrief(li)
+                            brief.favoriteId = findFavDelId(li)
+                            pushFav(brief)
+                        } catch (_) {}
+                    }
+                }
+
+                // 4. 通用兜底：若書架使用其他內聯卡片類名，自動從 #bodywrap 內的 -aid- 鏈接回溯卡片
+                if (comics.length === 0) {
+                    const scope = document.querySelector('#bodywrap') || document
+                    for (const a of scope.querySelectorAll('a[href*="-aid-"]')) {
+                        try {
+                            const href = a.attributes.href || ''
+                            if (!/-aid-\d+/.test(href)) continue
+                            const id = this.comicId(href)
+                            if (seen[id]) continue
+                            let card = a
+                            let coverEl = a.querySelector('img')
+                            let title = this.cleanText(a.attributes.title || a.text)
+                            for (let depth = 0; depth < 4 && card; depth++) {
+                                const p = card.parent
+                                if (!p) break
+                                card = p
+                                if (!coverEl) coverEl = card.querySelector('img')
+                                if (!title) {
+                                    for (const ta of card.querySelectorAll('a[href*="-aid-"]')) {
+                                        const t = this.cleanText(ta.attributes.title || ta.text)
+                                        if (t) { title = t; break }
+                                    }
+                                }
+                                if (coverEl && title) break
+                            }
+                            if (!title) continue
+                            const text = card ? String(card.text || '') : ''
+                            const pageMatch = /(?:頁數|页数)[：:]\s*(\d+)|(\d+)\s*(?:張|张|頁|页|[Pp])\b/.exec(text)
+                            const pages = pageMatch ? Number(pageMatch[1] || pageMatch[2]) : undefined
+                            const dateMatch = /(\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/.exec(text)
+                            pushFav({
+                                id,
+                                title,
+                                subTitle: '',
+                                tags: [],
+                                pages,
+                                maxPage: pages,
+                                favoriteId: card ? findFavDelId(card) : undefined,
+                                cover: coverEl
+                                    ? this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original'])
+                                    : '',
+                                description: dateMatch ? dateMatch[1] : '',
+                            })
+                        } catch (_) {}
+                    }
+                }
+
                 return { comics, maxPage: this.lastPage(document, page) }
             } finally {
                 document.dispose()
