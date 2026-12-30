@@ -558,21 +558,33 @@ class WnacgComicSource extends ComicSource {
     }
 
     _extractDescription(document, rawHtml) {
-        const lines = []
+        const introLines = []
+        const fallbackLines = []
+        let foundIntro = false
         let candidates = document.querySelectorAll('div.asTBcell.uwconn > p')
         if (!candidates || candidates.length === 0) {
             candidates = document.querySelectorAll('div.asTBcell.uwconn p')
         }
         for (const p of candidates || []) {
             const attrs = p.attributes || {}
-            if (attrs.id === 'rm-state') continue
+            const idAttr = String(attrs.id || '').toLowerCase()
+            const clsAttr = String(attrs.class || '').toLowerCase()
+            if (idAttr === 'rm-state' || idAttr.startsWith('ai') || clsAttr.includes('ai-')) continue
             const style = String(attrs.style || '').replace(/\s+/g, '').toLowerCase()
             if (style.includes('display:none')) continue
             const t = this._extractElementTextWithBr(p)
-            if (t) lines.push(t)
+            if (!t) continue
+            if (/^AI\s*功能[：:]/i.test(t)) continue
+            if (/^(?:簡介|简介)[：:]/.test(t)) {
+                foundIntro = true
+                const body = t.replace(/^(?:簡介|简介)[：:]\s*/, '').trim()
+                if (body) introLines.push(body)
+            } else {
+                fallbackLines.push(t)
+            }
         }
-        let desc = lines.join('\n').trim()
-        if (!desc && rawHtml) {
+        let desc = (foundIntro ? introLines : fallbackLines).join('\n').trim()
+        if (!foundIntro && !desc && rawHtml) {
             const m = /<p\b[^>]*>\s*(?:簡介|简介)[：:]([\s\S]*?)<\/p>/i.exec(rawHtml)
             if (m) {
                 desc = this._decodeBasicEntities(
