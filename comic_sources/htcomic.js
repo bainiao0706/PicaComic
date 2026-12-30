@@ -526,12 +526,76 @@ class WnacgComicSource extends ComicSource {
         },
     }
 
+    _extractElementTextWithBr(el) {
+        try {
+            const nodes = el.nodes
+            if (Array.isArray(nodes) && nodes.length > 0) {
+                const parts = []
+                for (const node of nodes) {
+                    if (node.type === 'text') {
+                        parts.push(String(node.text || ''))
+                    } else if (node.type === 'element') {
+                        const child = node.toElement()
+                        if (!child) continue
+                        const tag = String(child.localName || '').toLowerCase()
+                        if (tag === 'br') {
+                            parts.push('\n')
+                        } else {
+                            parts.push(String(child.text || ''))
+                        }
+                    }
+                }
+                const joined = parts.join('').replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+                if (joined) return joined
+            }
+        } catch (_) {}
+        return String(el.text || '').replace(/\r\n?/g, '\n').trim()
+    }
+
+    _decodeBasicEntities(s) {
+        return String(s || '')
+            .replace(/&nbsp;/gi, ' ')
+            .replace(/&lt;/gi, '<')
+            .replace(/&gt;/gi, '>')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#0*39;|&apos;/gi, "'")
+            .replace(/&amp;/gi, '&')
+    }
+
+    _extractDescription(document, rawHtml) {
+        const lines = []
+        let candidates = document.querySelectorAll('div.asTBcell.uwconn > p')
+        if (!candidates || candidates.length === 0) {
+            candidates = document.querySelectorAll('div.asTBcell.uwconn p')
+        }
+        for (const p of candidates || []) {
+            const attrs = p.attributes || {}
+            if (attrs.id === 'rm-state') continue
+            const style = String(attrs.style || '').replace(/\s+/g, '').toLowerCase()
+            if (style.includes('display:none')) continue
+            const t = this._extractElementTextWithBr(p)
+            if (t) lines.push(t)
+        }
+        let desc = lines.join('\n').trim()
+        if (!desc && rawHtml) {
+            const m = /<p\b[^>]*>\s*(?:簡介|简介)[：:]([\s\S]*?)<\/p>/i.exec(rawHtml)
+            if (m) {
+                desc = this._decodeBasicEntities(
+                    m[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '')
+                ).replace(/\r\n?/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
+            }
+        }
+        desc = desc.replace(/^(?:簡介|简介)[：:]\s*/, '').trim()
+        return desc || '暂无简介'
+    }
+
     comic = {
         loadInfo: async (id) => {
             id = this.comicId(id)
-            let document = new HtmlDocument(await this.get(
+            const html = await this.get(
                 '/photos-index-page-1-aid-' + id + '.html?order=asc&mode=list'
-            ))
+            )
+            let document = new HtmlDocument(html)
             try {
                 const titleEl = document.querySelector('div.userwrap > h2')
                 const coverEl = document.querySelector('div.userwrap > div.asTB > div.asTBcell.uwthumb > img')
@@ -561,18 +625,7 @@ class WnacgComicSource extends ComicSource {
                     }
                 }
 
-                // 跳过隐藏的 <p id="rm-state" style="display:none;"></p>
-                let description = ''
-                for (const p of document.querySelectorAll('div.asTBcell.uwconn > p')) {
-                    if (p.attributes && p.attributes.id === 'rm-state') continue
-                    const style = String((p.attributes && p.attributes.style) || '').replace(/\s+/g, '')
-                    if (style.includes('display:none')) continue
-                    const t = String(p.text || '').trim()
-                    if (t) {
-                        description = t
-                        break
-                    }
-                }
+                const description = this._extractDescription(document, html)
 
                 const tagSelector = isSeries ? 'div.asTBcell.uwconn a.tagshow' : 'a.tagshow'
                 const tagList = []
