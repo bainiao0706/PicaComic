@@ -242,6 +242,11 @@ class WnacgComicSource extends ComicSource {
                 if (n > maxPage) maxPage = n
             }
         }
+        const thisPageEl = document.querySelector('div.f_left.paginator span.thispage')
+        if (thisPageEl) {
+            const cur = Number(String(thisPageEl.text || '').trim())
+            if (Number.isFinite(cur) && cur > maxPage) maxPage = cur
+        }
         return maxPage > 0 ? maxPage : fallback
     }
 
@@ -870,10 +875,18 @@ class WnacgComicSource extends ComicSource {
             return true
         },
         loadComics: async (page, folder) => {
+            const folderId = (folder == null || String(folder).trim() === '')
+                ? '0'
+                : String(folder).trim()
             const document = new HtmlDocument(await this.get(
-                '/users-users_fav-page-' + page + '-c-' + (folder ?? '0') + '.html'
+                '/users-users_fav-page-' + page + '-c-' + encodeURIComponent(folderId) + '.html'
             ))
             try {
+                const thisPageEl = document.querySelector('div.f_left.paginator span.thispage')
+                const thisPage = thisPageEl ? Number(String(thisPageEl.text || '').trim()) : null
+                if (Number.isFinite(thisPage) && thisPage > 0 && thisPage < page) {
+                    return { comics: [], maxPage: thisPage }
+                }
                 const comics = []
                 for (const element of document.querySelectorAll('div.asTB')) {
                     try {
@@ -888,18 +901,18 @@ class WnacgComicSource extends ComicSource {
                         const favMatch = /del-id-(\d+)/.exec(onclick)
                         const favoriteId = favMatch ? favMatch[1] : undefined
                         if (favoriteId) {
-                            this._favoriteIds[this.favoriteKey(id, folder)] = favoriteId
+                            this._favoriteIds[this.favoriteKey(id, folderId)] = favoriteId
                         }
                         const descEl = element.querySelector('div.box_cel.u_listcon > p.l_catg > span')
                         comics.push({
                             id,
-                            title: String(titleEl.text || '').trim(),
+                            title: this.cleanText(titleEl.text),
                             subTitle: '',
                             tags: [],
                             pages,
                             maxPage: pages,
                             favoriteId,
-                            cover: this.absoluteUrl(coverEl.attributes.src),
+                            cover: this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original']),
                             description: descEl
                                 ? String(descEl.text || '').replace(/創建時間：|创建时间：/g, '').trim()
                                 : '',
