@@ -1,0 +1,834 @@
+class WnacgComicSource extends ComicSource {
+    name = '绅士漫画'
+    key = 'htmanga'
+    version = '2.0.2'
+    minAppVersion = '4.9.3'
+    url = ''
+
+    // 如需强制覆盖 App 内置分流设置，可在此填写域名；留空则优先读取 App 设置
+    apiOverride = ''
+    fallbackApi = 'https://www.wnacg.com'
+
+    _favoriteIds = {}
+    _loginSessions = {}
+    _thumbnailPages = {}
+    // 用户投稿列表快照 URL 缓存: 首页路径 -> { [page]: 带 c 参数的搜索 URL }
+    _userSearchUrls = {}
+
+    get baseUrl() {
+        if (this.apiOverride && this.apiOverride.trim()) {
+            return this.normalizeApi(this.apiOverride)
+        }
+        try {
+            if (typeof sendMessage === 'function') {
+                const state = sendMessage({ method: 'htmanga_state', key: this.key })
+                if (state && state.baseUrl) {
+                    return this.normalizeApi(state.baseUrl)
+                }
+            }
+        } catch (_) {}
+        return this.normalizeApi(this.fallbackApi)
+    }
+
+    normalizeApi(value) {
+        let url = String(value || '').trim().replace(/\/+$/, '')
+        if (!url) return 'https://www.wnacg.com'
+        if (!/^https?:\/\//i.test(url)) url = 'https://' + url
+        if (!/^https?:\/\/[a-z0-9.-]+(?::\d+)?(?:\/[^?#\s]*)?$/i.test(url)) {
+            throw new Error('Invalid URL: ' + url)
+        }
+        return url
+    }
+
+    absoluteUrl(path) {
+        if (path == null) return ''
+        let s = String(path).trim()
+        if (!s) return ''
+        // 修复历史异常 "https:https://..." 或 "https:host/..."
+        if (/^https?:https?:\/\//i.test(s)) {
+            s = s.replace(/^https?:/i, '')
+        }
+        if (/^https?:\/\//i.test(s)) {
+            return s.replace(/^(https?:)\/{2,}/i, '$1//')
+        }
+        // 兼容详情页返回的 4 斜杠 "////t4.qy0.ru/..." 及普通 "//..."
+        if (/^\/{2,}/.test(s)) {
+            return 'https://' + s.replace(/^\/+/, '')
+        }
+        if (/^https?:/i.test(s)) {
+            return s.replace(/^(https?:)(?!\/\/)/i, '$1//')
+        }
+        return this.baseUrl + '/' + s.replace(/^\/+/, '')
+    }
+
+    get headers() {
+        return {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Referer': this.baseUrl + '/',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        }
+    }
+
+    _isLoginForm(body) {
+        return /<input\b[^>]*\bname\s*=\s*["']login_name["']/i.test(body) &&
+            /<input\b[^>]*\bname\s*=\s*["']login_pass["']/i.test(body)
+    }
+
+    async get(path) {
+        const res = await Network.get(this.absoluteUrl(path), this.headers)
+        if (res.status !== 200) throw new Error('HTTP ' + res.status)
+        const body = String(res.body ?? '')
+        if (/users-login/.test(res.url || '') || this._isLoginForm(body)) {
+            throw new Error('Login expired: 未登录或登录到期')
+        }
+        return body
+    }
+
+    async post(path, data, extraHeaders = null) {
+        const headers = {
+            ...this.headers,
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            ...(extraHeaders || {}),
+        }
+        const res = await Network.post(this.absoluteUrl(path), headers, data)
+        if (res.status !== 200) throw new Error('HTTP ' + res.status)
+        return res.body
+    }
+
+    loginSession(id) {
+        const session = this._loginSessions[id]
+        if (!session) throw new Error('Login cancelled')
+        return session
+    }
+
+    loginWebviewScript() {
+        // 在站点登录页内调用官方滑块弹窗，由用户本人完成验证后回传 sliderPass 与 Cookie
+        return `(() => {
+            const state = window.__wnacgScriptLogin ||
+                (window.__wnacgScriptLogin = { opened: false, sliderPass: '', cancelled: false });
+            if (!state.opened && window.SliderCaptcha &&
+                typeof window.SliderCaptcha.open === 'function') {
+                state.opened = true;
+                window.SliderCaptcha.open(
+                    pass => { state.sliderPass = String(pass || ''); },
+                    () => { state.cancelled = true; }
+                );
+            }
+            return {
+                url: location.href,
+                userAgent: navigator.userAgent,
+                sliderPass: state.sliderPass,
+                cancelled: state.cancelled
+            };
+        })()`
+    }
+
+    async attemptLogin(username, password, sliderPass, userAgent) {
+        const extra = {}
+        if (userAgent) extra['User-Agent'] = userAgent
+        const body = 'login_name=' + encodeURIComponent(username) +
+            '&login_pass=' + encodeURIComponent(password) +
+            '&slider_pass=' + encodeURIComponent(sliderPass)
+        const raw = await this.post('/users-check_login.html', body, extra)
+        return typeof raw === 'string' ? JSON.parse(raw) : raw
+    }
+
+    compact(value) {
+        return String(value || '').replace(/[\n\r \t]/g, '')
+    }
+
+    comicId(link) {
+        const s = String(link || '').replace(/^ch_/, '').trim()
+        if (/^\d+$/.test(s)) return s
+        const match = /-aid-(\d+)/.exec(s)
+        if (!match) throw new Error('Invalid comic ID: ' + link)
+        return match[1]
+    }
+
+    _parseInfoCol(rawText) {
+        const normalized = String(rawText || '').replace(/[\n\r\t]/g, ' ').trim()
+        if (!normalized) return { time: '', pages: 0 }
+        const pagesMatch = /(\d+)\s*(?:張|张|頁|页|[Pp])/.exec(normalized)
+        const pages = pagesMatch ? Number(pagesMatch[1]) : 0
+        const parts = normalized.split(/[,，]/).map((e) => e.trim()).filter(Boolean)
+        let time = ''
+        for (const p of parts) {
+            if (/\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(p) || p.includes('創建於') || p.includes('创建于')) {
+                time = p
+                    .replace(/創建於|创建于|創建時間：|创建时间：/g, '')
+                    .trim()
+                break
+            }
+        }
+        if (!time && parts.length > 0) {
+            time = parts.find((p) => !/^\d+\s*(?:張|张|頁|页|[Pp])/.test(p)) || parts[0]
+        }
+        return { time, pages }
+    }
+
+    parseBrief(element, home = false) {
+        const linkEl = element.querySelector('div.pic_box > a')
+        const imgEl = element.querySelector('div.pic_box > a > img')
+        const titleEl = element.querySelector('div.info > div.title > a')
+        if (!linkEl || !imgEl || !titleEl) {
+            throw new Error('Incomplete comic item')
+        }
+        const infoEl = element.querySelector('div.info > div.info_col')
+        const { time, pages } = this._parseInfoCol(infoEl ? infoEl.text : '')
+        const rawTitle = home
+            ? (titleEl.attributes.title || titleEl.text)
+            : (titleEl.attributes.title ?? titleEl.text)
+        const title = String(rawTitle || '').replace(/<\/?em>/g, '').trim()
+        const descParts = []
+        if (pages > 0) descParts.push(pages + 'P')
+        if (time) descParts.push(time)
+        return {
+            id: this.comicId(linkEl.attributes.href),
+            title: title,
+            subTitle: '',
+            cover: this.absoluteUrl(imgEl.attributes.src),
+            description: descParts.join(' · '),
+            tags: [],
+            pages: pages > 0 ? pages : undefined,
+            maxPage: pages > 0 ? pages : undefined,
+        }
+    }
+
+    listUrl(url, page) {
+        url = this.absoluteUrl(url)
+        const userMatch = /\/albums-user-uid-(\d+)/.exec(url)
+        if (userMatch) {
+            const base = this.baseUrl + '/search/index.php?q=%2A&m=&syn=yes&f=_all&s=create_time_DESC&u=' + userMatch[1]
+            return page > 1 ? base + '&p=' + page : base
+        }
+        if (page <= 1) return url
+        if (url.includes('search')) {
+            if (/([?&])p=\d+/.test(url)) {
+                return url.replace(/([?&])p=\d+/, '$1p=' + page)
+            }
+            return url + (url.includes('?') ? '&' : '?') + 'p=' + page
+        }
+        if (url.includes('ranking')) {
+            if (/ranking-page-\d+/.test(url)) {
+                return url.replace(/ranking-page-\d+/, 'ranking-page-' + page)
+            }
+            return url.replace(/ranking/, 'ranking-page-' + page)
+        }
+        if (/\/albums\.html$/i.test(url)) {
+            return url.replace(/\/albums\.html$/i, '/albums-index-page-' + page + '.html')
+        }
+        if (/-page-\d+/.test(url)) {
+            return url.replace(/-page-\d+/, '-page-' + page)
+        }
+        if (!url.includes('albums-')) url = url.replace(/\.html$/i, '-.html')
+        if (url.includes('albums-index-')) {
+            return url.replace('albums-index-', 'albums-index-page-' + page + '-')
+        }
+        if (url.includes('albums-')) {
+            return url.replace('albums-', 'albums-index-page-' + page + '-')
+        }
+        return url
+    }
+
+    lastPage(document, fallback) {
+        let maxPage = 0
+        for (const a of document.querySelectorAll('div.f_left.paginator a')) {
+            const text = String(a.text || '').trim()
+            if (/^\d+$/.test(text)) {
+                const n = Number(text)
+                if (n > maxPage) maxPage = n
+            }
+        }
+        return maxPage > 0 ? maxPage : fallback
+    }
+
+    async getComicList(url, page = 1, searchPage = false) {
+        const document = new HtmlDocument(await this.get(this.listUrl(url, page)))
+        try {
+            const elements = document.querySelectorAll('div.grid div.gallary_wrap > ul.cc > li')
+            const comics = []
+            for (const element of elements) {
+                try {
+                    comics.push(this.parseBrief(element))
+                } catch (_) {}
+            }
+            let maxPage = 1
+            if (searchPage) {
+                if (elements.length === 0) {
+                    maxPage = 1
+                } else {
+                    let total = 0
+                    for (const p of document.querySelectorAll('p.result')) {
+                        const text = p.text || ''
+                        if (text.includes('符合查詢結果') || text.includes('符合查询结果') ||
+                            text.includes('大約有') || text.includes('大约有')) {
+                            const b = p.querySelector('b')
+                            if (b) {
+                                total = Number(String(b.text || '').replace(/\D/g, '')) || 0
+                                if (total > 0) break
+                            }
+                        }
+                    }
+                    if (!total) {
+                        const fb = document.querySelector('p.result > b')
+                        if (fb) total = Number(String(fb.text || '').replace(/\D/g, '')) || 0
+                    }
+                    maxPage = total > 0
+                        ? Math.ceil(total / elements.length)
+                        : this.lastPage(document, page)
+                }
+            } else {
+                maxPage = this.lastPage(document, 1)
+            }
+            let thisPage = null
+            const thisPageEl = document.querySelector('div.f_left.paginator span.thispage')
+            if (thisPageEl) thisPage = Number(thisPageEl.text)
+            const pageUrls = {}
+            for (const a of document.querySelectorAll('div.f_left.paginator a')) {
+                const href = a.attributes.href
+                if (!href || !href.includes('/search/index.php')) continue
+                const pm = /[?&]p=(\d+)/.exec(href)
+                if (pm) pageUrls[Number(pm[1])] = href
+            }
+            return { comics, maxPage, thisPage, pageUrls }
+        } finally {
+            document.dispose()
+        }
+    }
+
+    async getUserComics(firstUrl, page) {
+        const m = /albums-user-uid-(\d+)/.exec(firstUrl)
+        if (!m) return { comics: [], maxPage: null }
+        if (page === 1) delete this._userSearchUrls[firstUrl]
+        let urls = this._userSearchUrls[firstUrl]
+        if (!urls) {
+            urls = {}
+            this._userSearchUrls[firstUrl] = urls
+        }
+        const base = '/search/index.php?q=%2A&m=&syn=yes&f=_all&s=create_time_DESC&u=' + m[1]
+        const plainUrl = base + (page > 1 ? '&p=' + page : '')
+        const url = urls[page] ?? plainUrl
+        let res = await this.getComicList(url, 1)
+        if (res.thisPage != null && res.thisPage !== page) {
+            res = await this.getComicList(plainUrl, 1)
+        }
+        if (res.thisPage == null || res.thisPage === page) {
+            for (const k of Object.keys(res.pageUrls || {})) {
+                urls[Number(k)] = res.pageUrls[k]
+            }
+        }
+        return { comics: res.comics, maxPage: null }
+    }
+
+    account = {
+        type: 'script',
+        begin: (id) => {
+            this._loginSessions[id] = { sliderPass: '', userAgent: '' }
+            return {
+                title: '登录绅士漫画',
+                usernameLabel: '用户名',
+                passwordLabel: '密码',
+                verificationRequired: true,
+                verificationPrompt: '需要先完成滑块验证',
+                verifiedLabel: '滑块验证已完成',
+                verifyLabel: '继续',
+                submitLabel: '登录',
+                registerLabel: '创建账号',
+                registerUrl: this.baseUrl + '/albums.html',
+            }
+        },
+        webview: (id, mode) => {
+            const session = this.loginSession(id)
+            session.sliderPass = ''
+            session.userAgent = ''
+            return {
+                title: '滑块验证',
+                url: this.baseUrl + '/users-login.html',
+                cookieUrl: this.baseUrl + '/',
+                pollScript: this.loginWebviewScript(),
+                pollIntervalMs: 750,
+            }
+        },
+        onWebviewEvent: (id, mode, event) => {
+            const session = this.loginSession(id)
+            const url = String(event.url || '')
+            if (url !== this.baseUrl && !url.startsWith(this.baseUrl + '/')) return {}
+            if (event.cancelled) return { close: true, message: '已取消滑块验证' }
+            if (!event.sliderPass) return {}
+            if (Array.isArray(event.cookies) && event.cookies.length > 0) {
+                Network.setCookies(this.baseUrl, event.cookies)
+            }
+            session.sliderPass = String(event.sliderPass)
+            session.userAgent = String(event.userAgent || '')
+            return { verified: true, close: true }
+        },
+        submit: async (id, username, password) => {
+            const session = this.loginSession(id)
+            if (!session.sliderPass) {
+                return { verificationRequired: true, message: '请先完成滑块验证' }
+            }
+            const sliderPass = session.sliderPass
+            session.sliderPass = ''
+            try {
+                const data = await this.attemptLogin(
+                    username, password, sliderPass, session.userAgent
+                )
+                this.loginSession(id)
+                const message = String(data?.html || '')
+                const ok = data?.ret === true ||
+                    message.includes('登錄成功') ||
+                    message.includes('登录成功')
+                if (!ok) {
+                    return {
+                        verificationRequired: true,
+                        message: message || '登录失败',
+                    }
+                }
+                this._favoriteIds = {}
+                this.saveData('name', username)
+                return { success: true }
+            } catch (e) {
+                this.loginSession(id)
+                return {
+                    verificationRequired: true,
+                    message: '登录失败: ' + (e?.message || String(e)),
+                }
+            }
+        },
+        end: (id) => {
+            delete this._loginSessions[id]
+            return {}
+        },
+        logout: () => {
+            this._loginSessions = {}
+            Network.deleteCookies(this.baseUrl)
+            this._favoriteIds = {}
+            this.saveData('name', null)
+            this.saveData('account', null)
+        },
+    }
+
+    explore = [{
+        title: '绅士漫画',
+        type: 'multiPartPage',
+        load: async () => {
+            const document = new HtmlDocument(await this.get(this.baseUrl))
+            try {
+                const titles = document.querySelectorAll('div.title_sort')
+                const blocks = document.querySelectorAll('div.bodywrap')
+                const count = Math.min(titles.length, blocks.length)
+                if (count === 0) throw new Error('未解析到首页漫画数据')
+                const parts = []
+                for (let i = 0; i < count; i++) {
+                    const h2 = titles[i].querySelector('div.title_h2')
+                    const moreEl = titles[i].querySelector('div.r > a')
+                    if (!h2 || !moreEl) continue
+                    const name = this.compact(h2.text)
+                    const link = moreEl.attributes.href || '/albums.html'
+                    const comics = []
+                    for (const el of blocks[i].querySelectorAll('div.gallary_wrap > ul.cc > li')) {
+                        try {
+                            comics.push(this.parseBrief(el, true))
+                        } catch (_) {}
+                    }
+                    parts.push({
+                        title: name,
+                        comics: comics,
+                        viewMore: { page: 'category', attributes: { category: name, param: link } },
+                    })
+                }
+                return parts
+            } finally {
+                document.dispose()
+            }
+        },
+    }]
+
+    category = {
+        title: '绅士漫画',
+        key: 'htmanga',
+        enableRankingPage: true,
+        parts: [
+            {
+                name: '最新',
+                type: 'fixed',
+                categories: ['最新漫画'],
+                itemType: 'category',
+                categoryParams: ['/albums.html'],
+            },
+            {
+                name: '同人志',
+                type: 'fixed',
+                categories: ['同人志', '同人志-汉化', '同人志-日语', '同人志-English', '同人志-CG画集', '同人志-3D漫画', '同人志-Cosplay'],
+                itemType: 'category',
+                categoryParams: [5, 1, 12, 16, 2, 22, 3].map((id) => '/albums-index-cate-' + id + '.html'),
+            },
+            {
+                name: '单行本',
+                type: 'fixed',
+                categories: ['单行本', '单行本-汉化', '单行本-日语', '单行本-English'],
+                itemType: 'category',
+                categoryParams: [6, 9, 13, 17].map((id) => '/albums-index-cate-' + id + '.html'),
+            },
+            {
+                name: '杂志&短篇',
+                type: 'fixed',
+                categories: ['杂志&短篇', '杂志&短篇-汉化', '杂志&短篇-日语', '杂志&短篇-English'],
+                itemType: 'category',
+                categoryParams: [7, 10, 14, 18].map((id) => '/albums-index-cate-' + id + '.html'),
+            },
+            {
+                name: '韩漫',
+                type: 'fixed',
+                categories: ['韩漫', '韩漫-汉化', '韩漫-其它'],
+                itemType: 'category',
+                categoryParams: [19, 20, 21].map((id) => '/albums-index-cate-' + id + '.html'),
+            },
+            {
+                name: 'AI',
+                type: 'fixed',
+                categories: ['AI图集'],
+                itemType: 'category',
+                categoryParams: ['/albums-index-cate-37.html'],
+            },
+        ],
+    }
+
+    categoryComics = {
+        load: async (category, param, options, page) => {
+            if (param === 'ca') {
+                return this.getUserComics(category, page)
+            }
+            const res = await this.getComicList(param || '/albums.html', page)
+            return { comics: res.comics, maxPage: res.maxPage }
+        },
+        ranking: {
+            options: ['day-今日', 'week-本週', 'month-本月'],
+            load: async (option, page) => {
+                const res = await this.getComicList(
+                    '/albums-favorite_ranking-type-' + option + '.html',
+                    page
+                )
+                return { comics: res.comics, maxPage: res.maxPage }
+            },
+        },
+    }
+
+    search = {
+        load: async (keyword, options, page) => {
+            const res = await this.getComicList(
+                '/search/?q=' + encodeURIComponent(keyword) + '&f=_all&s=create_time_DESC&syn=yes',
+                page,
+                true
+            )
+            return { comics: res.comics, maxPage: res.maxPage }
+        },
+    }
+
+    comic = {
+        loadInfo: async (id) => {
+            id = this.comicId(id)
+            let document = new HtmlDocument(await this.get(
+                '/photos-index-page-1-aid-' + id + '.html?order=asc&mode=list'
+            ))
+            try {
+                const titleEl = document.querySelector('div.userwrap > h2')
+                const coverEl = document.querySelector('div.userwrap > div.asTB > div.asTBcell.uwthumb > img')
+                if (!titleEl || !coverEl) {
+                    throw new Error('未解析到漫画详情元素')
+                }
+                const title = this.compact(titleEl.text)
+                const cover = this.absoluteUrl(coverEl.attributes.src)
+                const isSeries = document.querySelector('#sr_pub') !== null
+
+                let category = ''
+                let countText = ''
+                let pages = 0
+                for (const label of document.querySelectorAll('div.asTBcell.uwconn > label')) {
+                    const text = String(label.text || '').trim()
+                    const sep = text.includes('：') ? '：' : (text.includes(':') ? ':' : null)
+                    if (!sep) continue
+                    const idx = text.indexOf(sep)
+                    const k = text.slice(0, idx).trim()
+                    const v = text.slice(idx + 1).trim()
+                    if (k.includes('分類') || k.includes('分类')) {
+                        category = v
+                    } else if (k.includes('頁數') || k.includes('页数') || k.includes('話數') || k.includes('话数') || k.includes('章節') || k.includes('章节')) {
+                        countText = v
+                        const pm = /\d+/.exec(v)
+                        if (pm && !isSeries) pages = Number(pm[0])
+                    }
+                }
+
+                // 跳过隐藏的 <p id="rm-state" style="display:none;"></p>
+                let description = ''
+                for (const p of document.querySelectorAll('div.asTBcell.uwconn > p')) {
+                    if (p.attributes && p.attributes.id === 'rm-state') continue
+                    const style = String((p.attributes && p.attributes.style) || '').replace(/\s+/g, '')
+                    if (style.includes('display:none')) continue
+                    const t = String(p.text || '').trim()
+                    if (t) {
+                        description = t
+                        break
+                    }
+                }
+
+                const tagSelector = isSeries ? 'div.asTBcell.uwconn a.tagshow' : 'a.tagshow'
+                const tagList = []
+                for (const tag of document.querySelectorAll(tagSelector)) {
+                    const t = String(tag.text || '').trim()
+                    if (t) tagList.push(t)
+                }
+
+                const uploaderEl = document.querySelector('div.asTBcell.uwuinfo > a > p')
+                const uploader = uploaderEl ? String(uploaderEl.text || '').trim() : ''
+                const uploaderAnchor = document.querySelector('div.asTBcell.uwuinfo > a')
+                const uploaderLink = uploaderAnchor ? (uploaderAnchor.attributes.href || '') : ''
+                const avatarEl = document.querySelector('div.asTBcell.uwuinfo > a > img')
+                const avatar = avatarEl ? this.absoluteUrl(avatarEl.attributes.src) : ''
+                const uploadNumEl = document.querySelector('div.asTBcell.uwuinfo > p > font')
+                const uploadNum = uploadNumEl ? (Number(String(uploadNumEl.text || '').trim()) || 0) : 0
+
+                const thumbnails = isSeries
+                    ? []
+                    : document.querySelectorAll('div.pic_box.tb > a > img')
+                        .map((img) => this.absoluteUrl(img.attributes.src))
+                        .filter(Boolean)
+
+                if (!isSeries && pages <= 0) {
+                    pages = thumbnails.length
+                }
+                const thumbnailMaxPage = isSeries ? 0 : (pages > 0 ? Math.ceil(pages / 12) : 1)
+                this._thumbnailPages[id] = thumbnailMaxPage
+
+                const tagsMap = {}
+                if (isSeries && countText) tagsMap['章节'] = [countText]
+                if (category) tagsMap['分类'] = [category]
+                if (tagList.length > 0) tagsMap['标签'] = tagList
+
+                const result = {
+                    title: title,
+                    subTitle: uploader,
+                    cover: cover,
+                    description: description,
+                    tags: tagsMap,
+                    uploader: uploader
+                        ? {
+                            id: uploaderLink,
+                            name: uploader,
+                            avatarUrl: avatar,
+                            slogan: '投稿作品' + uploadNum + '部',
+                            updateTime: '投稿作品' + uploadNum + '部',
+                        }
+                        : undefined,
+                    pages: isSeries ? undefined : pages,
+                    maxPage: isSeries ? undefined : pages,
+                    isFavorite: false,
+                    thumbnails: thumbnails,
+                    thumbnailMaxPage: thumbnailMaxPage,
+                    url: this.baseUrl + '/photos-index-page-1-aid-' + id + '.html',
+                }
+
+                if (isSeries) {
+                    // 使用普通对象 + 非数字前缀键，兼容 flutter_qjs 并严格保持章节顺序
+                    const chapters = {}
+                    let chCount = 0
+                    let page = 1
+                    let maxPage = 1
+                    while (true) {
+                        for (const chapter of document.querySelectorAll('a[data-chid]')) {
+                            const chid = chapter.attributes['data-chid']
+                            if (chid) {
+                                chapters['ch_' + chid] = String(chapter.text || '').trim()
+                                chCount++
+                            }
+                        }
+                        for (const link of document.querySelectorAll('div.f_left.paginator a[href]')) {
+                            const match = /-page-(\d+)-/.exec(link.attributes.href)
+                            if (match) maxPage = Math.max(maxPage, Number(match[1]))
+                        }
+                        if (page >= maxPage) break
+                        page++
+                        document.dispose()
+                        document = null
+                        document = new HtmlDocument(await this.get(
+                            '/photos-index-page-' + page + '-aid-' + id + '.html?order=asc&mode=list'
+                        ))
+                    }
+                    if (chCount === 0) throw new Error('Invalid chapter directory')
+                    result.chapters = chapters
+                }
+
+                return result
+            } finally {
+                if (document) document.dispose()
+            }
+        },
+        loadThumbnails: async (id, next) => {
+            id = this.comicId(id)
+            const page = next == null ? 1 : Number(next) + 2
+            const document = new HtmlDocument(await this.get('/photos-index-page-' + page + '-aid-' + id + '.html'))
+            try {
+                if (document.querySelector('#sr_pub')) {
+                    return { thumbnails: [], next: null }
+                }
+                const thumbnails = document.querySelectorAll('div.pic_box.tb > a > img')
+                    .map((img) => this.absoluteUrl(img.attributes.src))
+                    .filter(Boolean)
+                const maxPage = this._thumbnailPages[id]
+                const hasMore = maxPage != null ? page < maxPage : thumbnails.length === 12
+                return { thumbnails, next: hasMore ? String(page - 1) : null }
+            } finally {
+                document.dispose()
+            }
+        },
+        loadEp: async (id, epId) => {
+            const body = await this.get('/photos-gallery-aid-' + this.comicId(epId || id) + '.html')
+            const images = []
+            // 优先精确解析 imglist，先反转义 \" 与 \/，保留 ?verify= 签名并过滤站内提示图
+            const listMatch = /imglist\s*=\s*\[([\s\S]*?)\];/.exec(body)
+            if (listMatch) {
+                const unescaped = listMatch[1].replace(/\\"/g, '"').replace(/\\\//g, '/')
+                const itemRegex = /url\s*:\s*(?:fast_img_host\s*\+\s*)?"([^"]+)"/gi
+                let m
+                while ((m = itemRegex.exec(unescaped)) !== null) {
+                    const raw = m[1].trim()
+                    if (raw.includes('/themes/') || raw.includes('shoucang.jpg')) continue
+                    const url = this.absoluteUrl(raw)
+                    if (url) images.push(url)
+                }
+            }
+            if (images.length === 0) {
+                const pattern = /\/\/([\w./\[\]()?&=%+-]+)/g
+                let match
+                while ((match = pattern.exec(body)) !== null) {
+                    const candidate = match[1]
+                    if (candidate.includes('/themes/') || candidate.includes('shoucang.jpg')) continue
+                    images.push(this.absoluteUrl('//' + candidate))
+                }
+            }
+            if (images.length === 0) {
+                throw new Error('未解析到图片地址')
+            }
+            return { images }
+        },
+        onImageLoad: () => ({ headers: this.headers }),
+        onThumbnailLoad: () => ({ headers: this.headers }),
+        onClickTag: (namespace, tag) => ({ page: 'search', attributes: { keyword: tag } }),
+        idMatch: '^\\d+$',
+        link: {
+            domains: ['www.wnacg.com', 'wnacg.com'],
+            linkToId: (url) => /-aid-(\d+)\.html/.exec(url)?.[1] || null,
+        },
+    }
+
+    favoriteKey(id, folder) {
+        return JSON.stringify([this.baseUrl, this.loadData('name'), String(folder ?? '0'), String(id)])
+    }
+
+    favorites = {
+        multiFolder: true,
+        loadFolders: async (comicId) => {
+            const document = new HtmlDocument(await this.get('/users-addfav-id-210814.html'))
+            try {
+                const folders = comicId == null ? { '0': '全部' } : {}
+                for (const option of document.querySelectorAll('option')) {
+                    if (option.attributes.value) {
+                        folders[option.attributes.value] = String(option.text || '').trim()
+                    }
+                }
+                return { folders }
+            } finally {
+                document.dispose()
+            }
+        },
+        addFolder: async (name) => {
+            await this.post('/users-favc_save-id.html', 'favc_name=' + encodeURIComponent(name))
+            return true
+        },
+        deleteFolder: async (id) => {
+            if (String(id) === '0') throw new Error('不能删除全部收藏入口')
+            await this.get('/users-favclass_del-id-' + encodeURIComponent(id) + '.html?ajax=true&_t=' + Math.random())
+            return true
+        },
+        loadComics: async (page, folder) => {
+            const document = new HtmlDocument(await this.get(
+                '/users-users_fav-page-' + page + '-c-' + (folder ?? '0') + '.html'
+            ))
+            try {
+                const comics = []
+                for (const element of document.querySelectorAll('div.asTB')) {
+                    try {
+                        const titleEl = element.querySelector('div.box_cel.u_listcon > p.l_title > a')
+                        const coverEl = element.querySelector('div.asTBcell.thumb > div > img')
+                        if (!titleEl || !coverEl) continue
+                        const id = this.comicId(titleEl.attributes.href)
+                        const info = element.querySelector('div.box_cel.u_listcon > p.l_detla')?.text || ''
+                        const pageMatch = /(?:頁數|页数)[：:]\s*(\d+)/.exec(info)
+                        const pages = pageMatch ? Number(pageMatch[1]) : undefined
+                        const onclick = element.querySelector('div.box_cel.u_listcon > p.alopt > a')?.attributes.onclick || ''
+                        const favMatch = /del-id-(\d+)/.exec(onclick)
+                        const favoriteId = favMatch ? favMatch[1] : undefined
+                        if (favoriteId) {
+                            this._favoriteIds[this.favoriteKey(id, folder)] = favoriteId
+                        }
+                        const descEl = element.querySelector('div.box_cel.u_listcon > p.l_catg > span')
+                        comics.push({
+                            id,
+                            title: String(titleEl.text || '').trim(),
+                            subTitle: '',
+                            tags: [],
+                            pages,
+                            maxPage: pages,
+                            favoriteId,
+                            cover: this.absoluteUrl(coverEl.attributes.src),
+                            description: descEl
+                                ? String(descEl.text || '').replace(/創建時間：|创建时间：/g, '').trim()
+                                : '',
+                        })
+                    } catch (_) {}
+                }
+                return { comics, maxPage: this.lastPage(document, page) }
+            } finally {
+                document.dispose()
+            }
+        },
+        addOrDelFavorite: async (id, folder, isAdding, favoriteId) => {
+            if (isAdding) {
+                const body = await this.post(
+                    '/users-save_fav-id-' + encodeURIComponent(this.comicId(id)) + '.html',
+                    'favc_id=' + encodeURIComponent(folder)
+                )
+                if (typeof body === 'string' && this._isLoginForm(body)) {
+                    throw new Error('Login expired: 未登录或登录到期')
+                }
+            } else {
+                const context = JSON.parse(this.favoriteKey(id, folder))
+                const entries = Object.entries(this._favoriteIds)
+                const matching = entries.filter(([key]) => {
+                    const value = JSON.parse(key)
+                    return value[0] === context[0] && value[1] === context[1] && value[3] === context[3]
+                })
+                let recordId = favoriteId
+                if (!recordId && folder && String(folder) !== '0') {
+                    recordId = this._favoriteIds[this.favoriteKey(id, folder)]
+                }
+                if (!recordId) {
+                    const ids = new Set(matching.map(([, value]) => value))
+                    if (ids.size === 1) recordId = [...ids][0]
+                }
+                if (!recordId) throw new Error('请刷新收藏列表后再删除')
+                await this.get('/users-fav_del-id-' + encodeURIComponent(recordId) + '.html?ajax=true&_t=' + Math.random())
+                for (const [key, value] of matching) {
+                    if (value === recordId) delete this._favoriteIds[key]
+                }
+            }
+            return true
+        },
+    }
+
+    settings = {
+        htmanga: { type: 'native', page: 'htmanga' },
+    }
+}
