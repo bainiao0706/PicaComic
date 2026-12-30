@@ -86,7 +86,7 @@ class WnacgComicSource extends ComicSource {
         return body
     }
 
-    async post(path, data, extraHeaders = null) {
+    async post(path, data, extraHeaders = null, allowLoginForm = false) {
         const headers = {
             ...this.headers,
             'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
@@ -94,6 +94,12 @@ class WnacgComicSource extends ComicSource {
         }
         const res = await Network.post(this.absoluteUrl(path), headers, data)
         if (res.status !== 200) throw new Error('HTTP ' + res.status)
+        if (!allowLoginForm) {
+            const body = typeof res.body === 'string' ? res.body : ''
+            if (/users-login/.test(res.url || '') || (body && this._isLoginForm(body))) {
+                throw new Error('Login expired: 未登录或登录到期')
+            }
+        }
         return res.body
     }
 
@@ -131,7 +137,7 @@ class WnacgComicSource extends ComicSource {
         const body = 'normal=1&login_name=' + encodeURIComponent(username) +
             '&login_pass=' + encodeURIComponent(password) +
             '&slider_pass=' + encodeURIComponent(sliderPass)
-        const raw = await this.post('/users-check_login.html', body, extra)
+        const raw = await this.post('/users-check_login.html', body, extra, true)
         return typeof raw === 'string' ? JSON.parse(raw) : raw
     }
 
@@ -189,7 +195,7 @@ class WnacgComicSource extends ComicSource {
             id: this.comicId(linkEl.attributes.href),
             title: title,
             subTitle: '',
-            cover: this.absoluteUrl(imgEl.attributes.src),
+            cover: this.absoluteUrl(imgEl.attributes.src || imgEl.attributes['data-original']),
             description: time,
             tags: [],
             pages: pages > 0 ? pages : undefined,
@@ -265,6 +271,7 @@ class WnacgComicSource extends ComicSource {
                 if (elements.length === 0) {
                     maxPage = 1
                 } else {
+                    const paginatorMax = this.lastPage(document, 0)
                     let total = 0
                     for (const p of document.querySelectorAll('p.result')) {
                         const text = p.text || ''
@@ -281,9 +288,15 @@ class WnacgComicSource extends ComicSource {
                         const fb = document.querySelector('p.result > b')
                         if (fb) total = Number(String(fb.text || '').replace(/\D/g, '')) || 0
                     }
-                    maxPage = total > 0
-                        ? Math.ceil(total / elements.length)
-                        : this.lastPage(document, page)
+                    if (page === 1 && total > 0) {
+                        maxPage = Math.max(paginatorMax, Math.ceil(total / elements.length))
+                    } else if (paginatorMax > 0) {
+                        maxPage = paginatorMax
+                    } else if (total > 0 && elements.length >= 12) {
+                        maxPage = Math.max(page, Math.ceil(total / elements.length))
+                    } else {
+                        maxPage = page
+                    }
                 }
             } else {
                 maxPage = this.lastPage(document, 1)
@@ -316,16 +329,19 @@ class WnacgComicSource extends ComicSource {
         const base = '/search/index.php?q=%2A&m=&syn=yes&f=_all&s=create_time_DESC&u=' + m[1]
         const plainUrl = base + (page > 1 ? '&p=' + page : '')
         const url = urls[page] ?? plainUrl
-        let res = await this.getComicList(url, 1)
-        if (res.thisPage != null && res.thisPage !== page) {
-            res = await this.getComicList(plainUrl, 1)
+        let res = await this.getComicList(url, 1, true)
+        if (url !== plainUrl && res.thisPage != null && res.thisPage !== page) {
+            res = await this.getComicList(plainUrl, 1, true)
+        }
+        if (res.thisPage != null && res.thisPage > 0 && res.thisPage < page) {
+            return { comics: [], maxPage: res.thisPage }
         }
         if (res.thisPage == null || res.thisPage === page) {
             for (const k of Object.keys(res.pageUrls || {})) {
                 urls[Number(k)] = res.pageUrls[k]
             }
         }
-        return { comics: res.comics, maxPage: null }
+        return { comics: res.comics, maxPage: res.maxPage }
     }
 
     account = {
@@ -643,7 +659,7 @@ class WnacgComicSource extends ComicSource {
                     throw new Error('未解析到漫画详情元素')
                 }
                 const title = this.cleanText(titleEl.text)
-                const cover = this.absoluteUrl(coverEl.attributes.src)
+                const cover = this.absoluteUrl(coverEl.attributes.src || coverEl.attributes['data-original'])
                 const isSeries = document.querySelector('#sr_pub') !== null
                 this._isSeries[id] = isSeries
 
@@ -680,14 +696,16 @@ class WnacgComicSource extends ComicSource {
                 const uploaderAnchor = document.querySelector('div.asTBcell.uwuinfo > a')
                 const uploaderLink = uploaderAnchor ? (uploaderAnchor.attributes.href || '') : ''
                 const avatarEl = document.querySelector('div.asTBcell.uwuinfo > a > img')
-                const avatar = avatarEl ? this.absoluteUrl(avatarEl.attributes.src) : ''
+                const avatar = avatarEl
+                    ? this.absoluteUrl(avatarEl.attributes.src || avatarEl.attributes['data-original'])
+                    : ''
                 const uploadNumEl = document.querySelector('div.asTBcell.uwuinfo > p > font')
                 const uploadNum = uploadNumEl ? (Number(String(uploadNumEl.text || '').trim()) || 0) : 0
 
                 const thumbnails = isSeries
                     ? []
                     : document.querySelectorAll('div.pic_box.tb > a > img')
-                        .map((img) => this.absoluteUrl(img.attributes.src))
+                        .map((img) => this.absoluteUrl(img.attributes.src || img.attributes['data-original']))
                         .filter(Boolean)
 
                 if (!isSeries && pages <= 0) {
@@ -734,7 +752,7 @@ class WnacgComicSource extends ComicSource {
                         for (const chapter of document.querySelectorAll('a[data-chid]')) {
                             const chid = chapter.attributes['data-chid']
                             if (chid) {
-                                chapters['ch_' + chid] = String(chapter.text || '').trim()
+                                chapters['ch_' + chid] = this.cleanText(chapter.text)
                                 chCount++
                             }
                         }
@@ -771,7 +789,7 @@ class WnacgComicSource extends ComicSource {
                     return { thumbnails: [], next: null }
                 }
                 const thumbnails = document.querySelectorAll('div.pic_box.tb > a > img')
-                    .map((img) => this.absoluteUrl(img.attributes.src))
+                    .map((img) => this.absoluteUrl(img.attributes.src || img.attributes['data-original']))
                     .filter(Boolean)
                 const maxPage = this._thumbnailPages[id]
                 const hasMore = maxPage != null ? page < maxPage : thumbnails.length === 12
@@ -801,7 +819,8 @@ class WnacgComicSource extends ComicSource {
                 let match
                 while ((match = pattern.exec(body)) !== null) {
                     const candidate = match[1]
-                    if (candidate.includes('/themes/') || candidate.includes('shoucang.jpg')) continue
+                    if (candidate.includes('/themes/') || candidate.includes('/statics/') || candidate.includes('shoucang.jpg')) continue
+                    if (!/\.(?:jpe?g|png|webp|gif|avif|bmp)(?:[?#]|$)/i.test(candidate)) continue
                     images.push(this.absoluteUrl('//' + candidate))
                 }
             }
@@ -844,8 +863,19 @@ class WnacgComicSource extends ComicSource {
         },
     }
 
+    _normalizeFolderId(folder) {
+        return (folder == null || String(folder).trim() === '')
+            ? '0'
+            : String(folder).trim()
+    }
+
     favoriteKey(id, folder) {
-        return JSON.stringify([this.baseUrl, this.loadData('name'), String(folder ?? '0'), String(id)])
+        return JSON.stringify([
+            this.baseUrl,
+            this.loadData('name'),
+            this._normalizeFolderId(folder),
+            this.comicId(id),
+        ])
     }
 
     favorites = {
@@ -925,24 +955,23 @@ class WnacgComicSource extends ComicSource {
             }
         },
         addOrDelFavorite: async (id, folder, isAdding, favoriteId) => {
+            const cid = this.comicId(id)
+            const folderId = this._normalizeFolderId(folder)
             if (isAdding) {
-                const body = await this.post(
-                    '/users-save_fav-id-' + encodeURIComponent(this.comicId(id)) + '.html',
-                    'favc_id=' + encodeURIComponent(folder)
+                await this.post(
+                    '/users-save_fav-id-' + encodeURIComponent(cid) + '.html',
+                    'favc_id=' + encodeURIComponent(folderId)
                 )
-                if (typeof body === 'string' && this._isLoginForm(body)) {
-                    throw new Error('Login expired: 未登录或登录到期')
-                }
             } else {
-                const context = JSON.parse(this.favoriteKey(id, folder))
+                const context = JSON.parse(this.favoriteKey(cid, folderId))
                 const entries = Object.entries(this._favoriteIds)
                 const matching = entries.filter(([key]) => {
                     const value = JSON.parse(key)
                     return value[0] === context[0] && value[1] === context[1] && value[3] === context[3]
                 })
                 let recordId = favoriteId
-                if (!recordId && folder && String(folder) !== '0') {
-                    recordId = this._favoriteIds[this.favoriteKey(id, folder)]
+                if (!recordId && folderId !== '0') {
+                    recordId = this._favoriteIds[this.favoriteKey(cid, folderId)]
                 }
                 if (!recordId) {
                     const ids = new Set(matching.map(([, value]) => value))
