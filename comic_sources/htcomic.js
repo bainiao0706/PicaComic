@@ -12,6 +12,7 @@ class WnacgComicSource extends ComicSource {
     _favoriteIds = {}
     _loginSessions = {}
     _thumbnailPages = {}
+    _isSeries = {}
     // 用户投稿列表快照 URL 缓存: 首页路径 -> { [page]: 带 c 参数的搜索 URL }
     _userSearchUrls = {}
 
@@ -127,7 +128,7 @@ class WnacgComicSource extends ComicSource {
     async attemptLogin(username, password, sliderPass, userAgent) {
         const extra = {}
         if (userAgent) extra['User-Agent'] = userAgent
-        const body = 'login_name=' + encodeURIComponent(username) +
+        const body = 'normal=1&login_name=' + encodeURIComponent(username) +
             '&login_pass=' + encodeURIComponent(password) +
             '&slider_pass=' + encodeURIComponent(sliderPass)
         const raw = await this.post('/users-check_login.html', body, extra)
@@ -136,6 +137,10 @@ class WnacgComicSource extends ComicSource {
 
     compact(value) {
         return String(value || '').replace(/[\n\r \t]/g, '')
+    }
+
+    cleanText(value) {
+        return String(value || '').replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim()
     }
 
     comicId(link) {
@@ -179,16 +184,13 @@ class WnacgComicSource extends ComicSource {
         const rawTitle = home
             ? (titleEl.attributes.title || titleEl.text)
             : (titleEl.attributes.title ?? titleEl.text)
-        const title = String(rawTitle || '').replace(/<\/?em>/g, '').trim()
-        const descParts = []
-        if (pages > 0) descParts.push(pages + 'P')
-        if (time) descParts.push(time)
+        const title = this.cleanText(String(rawTitle || '').replace(/<\/?em>/g, ''))
         return {
             id: this.comicId(linkEl.attributes.href),
             title: title,
             subTitle: '',
             cover: this.absoluteUrl(imgEl.attributes.src),
-            description: descParts.join(' · '),
+            description: time,
             tags: [],
             pages: pages > 0 ? pages : undefined,
             maxPage: pages > 0 ? pages : undefined,
@@ -335,7 +337,7 @@ class WnacgComicSource extends ComicSource {
                 verifyLabel: '继续',
                 submitLabel: '登录',
                 registerLabel: '创建账号',
-                registerUrl: this.baseUrl + '/albums.html',
+                registerUrl: this.baseUrl + '/users-reg.html',
             }
         },
         webview: (id, mode) => {
@@ -479,13 +481,6 @@ class WnacgComicSource extends ComicSource {
                 categoryParams: [7, 10, 14, 18].map((id) => '/albums-index-cate-' + id + '.html'),
             },
             {
-                name: '韩漫',
-                type: 'fixed',
-                categories: ['韩漫', '韩漫-汉化', '韩漫-其它'],
-                itemType: 'category',
-                categoryParams: [19, 20, 21].map((id) => '/albums-index-cate-' + id + '.html'),
-            },
-            {
                 name: 'AI',
                 type: 'fixed',
                 categories: ['AI图集'],
@@ -589,6 +584,34 @@ class WnacgComicSource extends ComicSource {
         return desc || '暂无简介'
     }
 
+    _categoryPathFromLabel(label) {
+        const s = String(label || '').replace(/\s+/g, '').toLowerCase()
+        if (!s) return null
+        if (s.includes('ai')) return '/albums-index-cate-37.html'
+        if (s.includes('同人')) {
+            if (s.includes('漢化') || s.includes('汉化')) return '/albums-index-cate-1.html'
+            if (s.includes('日語') || s.includes('日语')) return '/albums-index-cate-12.html'
+            if (s.includes('english')) return '/albums-index-cate-16.html'
+            if (s.includes('cg')) return '/albums-index-cate-2.html'
+            if (s.includes('3d')) return '/albums-index-cate-22.html'
+            if (s.includes('cosplay')) return '/albums-index-cate-3.html'
+            return '/albums-index-cate-5.html'
+        }
+        if (s.includes('單行本') || s.includes('单行本')) {
+            if (s.includes('漢化') || s.includes('汉化')) return '/albums-index-cate-9.html'
+            if (s.includes('日語') || s.includes('日语')) return '/albums-index-cate-13.html'
+            if (s.includes('english')) return '/albums-index-cate-17.html'
+            return '/albums-index-cate-6.html'
+        }
+        if (s.includes('雜誌') || s.includes('杂志') || s.includes('短篇')) {
+            if (s.includes('漢化') || s.includes('汉化')) return '/albums-index-cate-10.html'
+            if (s.includes('日語') || s.includes('日语')) return '/albums-index-cate-14.html'
+            if (s.includes('english')) return '/albums-index-cate-18.html'
+            return '/albums-index-cate-7.html'
+        }
+        return null
+    }
+
     comic = {
         loadInfo: async (id) => {
             id = this.comicId(id)
@@ -602,9 +625,10 @@ class WnacgComicSource extends ComicSource {
                 if (!titleEl || !coverEl) {
                     throw new Error('未解析到漫画详情元素')
                 }
-                const title = this.compact(titleEl.text)
+                const title = this.cleanText(titleEl.text)
                 const cover = this.absoluteUrl(coverEl.attributes.src)
                 const isSeries = document.querySelector('#sr_pub') !== null
+                this._isSeries[id] = isSeries
 
                 let category = ''
                 let countText = ''
@@ -720,6 +744,9 @@ class WnacgComicSource extends ComicSource {
         },
         loadThumbnails: async (id, next) => {
             id = this.comicId(id)
+            if (this._isSeries[id]) {
+                return { thumbnails: [], next: null }
+            }
             const page = next == null ? 1 : Number(next) + 2
             const document = new HtmlDocument(await this.get('/photos-index-page-' + page + '-aid-' + id + '.html'))
             try {
@@ -753,7 +780,7 @@ class WnacgComicSource extends ComicSource {
                 }
             }
             if (images.length === 0) {
-                const pattern = /\/\/([\w./\[\]()?&=%+-]+)/g
+                const pattern = /\/\/([\w./\[\]()?&=%+@~-]+)/g
                 let match
                 while ((match = pattern.exec(body)) !== null) {
                     const candidate = match[1]
@@ -768,10 +795,34 @@ class WnacgComicSource extends ComicSource {
         },
         onImageLoad: () => ({ headers: this.headers }),
         onThumbnailLoad: () => ({ headers: this.headers }),
-        onClickTag: (namespace, tag) => ({ page: 'search', attributes: { keyword: tag } }),
+        onClickTag: (namespace, tag) => {
+            if (namespace === '标签') {
+                return {
+                    page: 'category',
+                    attributes: {
+                        category: tag,
+                        param: '/albums-index-tag-' + encodeURIComponent(tag) + '.html',
+                    },
+                }
+            }
+            if (namespace === '分类') {
+                const catePath = this._categoryPathFromLabel(tag)
+                if (catePath) {
+                    return {
+                        page: 'category',
+                        attributes: { category: tag, param: catePath },
+                    }
+                }
+            }
+            return { page: 'search', attributes: { keyword: tag } }
+        },
         idMatch: '^\\d+$',
         link: {
-            domains: ['www.wnacg.com', 'wnacg.com'],
+            domains: [
+                'www.wnacg.com', 'wnacg.com',
+                'www.wnacg.org', 'wnacg.org',
+                'www.wn01.uk', 'www.wn01.ru', 'www.wn02.ru',
+            ],
             linkToId: (url) => /-aid-(\d+)\.html/.exec(url)?.[1] || null,
         },
     }
@@ -783,7 +834,8 @@ class WnacgComicSource extends ComicSource {
     favorites = {
         multiFolder: true,
         loadFolders: async (comicId) => {
-            const document = new HtmlDocument(await this.get('/users-addfav-id-210814.html'))
+            const targetId = comicId ? this.comicId(comicId) : '210814'
+            const document = new HtmlDocument(await this.get('/users-addfav-id-' + targetId + '.html'))
             try {
                 const folders = comicId == null ? { '0': '全部' } : {}
                 for (const option of document.querySelectorAll('option')) {
